@@ -1,0 +1,1 @@
+const C="bs-v7";self.addEventListener("install",e=>{e.waitUntil(caches.open(C));self.skipWaiting()});self.addEventListener("activate",e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.map(x=>caches.delete(x)))));self.clients.claim()});
