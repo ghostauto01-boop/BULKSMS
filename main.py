@@ -7,14 +7,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from cryptography.fernet import Fernet
 from sqlalchemy import create_engine, Column, String, Integer, DateTime, Boolean, JSON, Text, ForeignKey, desc, func
-from sqlalchemy.orm import DeclarativeBase, Session, relationship
+from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
 from jose import jwt, JWTError
 import httpx
 
 # -- CONFIG --
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH  = "/tmp/bulksms.db"
-JWT_KEY  = os.getenv("JWT_SECRET", "bulksms-"+secrets.token_hex(16))
+JWT_KEY  = os.getenv("JWT_SECRET", "bulksms-default-secret-key-2026")
 GW_API   = "https://api.sms-gate.app/3rdparty/v1/messages"
 GW_DEV   = "https://api.sms-gate.app/3rdparty/v1/device"
 COOKIE   = "bs"
@@ -24,6 +24,9 @@ ENV_GW_P = os.getenv("SMSGATEWAY_PASSWORD","")
 
 # -- DB --
 engine = create_engine(f"sqlite:///{DB_PATH}",connect_args={"check_same_thread":False})
+_SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+def Session(engine_arg=None):
+    return _SessionLocal()
 class Base(DeclarativeBase):pass
 
 class User(Base):
@@ -75,7 +78,7 @@ class Campaign(Base):
 class MsgLog(Base):
     __tablename__="msglog"
     id=Column(String,primary_key=True,default=lambda:secrets.token_hex(12))
-    campaign_id=Column(String,nullable=False); contact_id=Column(String,nullable=True)
+    campaign_id=Column(String,default="",nullable=True); contact_id=Column(String,nullable=True)
     phone=Column(String,nullable=True); body=Column(Text,nullable=False)
     direction=Column(String,default="outbound"); status=Column(String,default="queued")
     msgid=Column(String,nullable=True); error=Column(String,nullable=True)
@@ -436,7 +439,7 @@ async def csv_upload(request: Request):
                 db.add(Contact(phone=pn,name=nm,email=em,data=cf,list_id=target.id));imp+=1
         for lst in lists_created:
             lst.count = db.query(func.count(Contact.id)).filter_by(list_id=lst.id,opted_out=False).scalar() or 0
-        db.commit()
+        db.commit(); db.close()
         return tpl.TemplateResponse("contacts_upload_result.html",{"request":request,"imported":imp,"skipped":skp,"merged":mrg,"lists_created":lists_created})
     except Exception as e:
         db.rollback();db.close()
@@ -595,15 +598,16 @@ async def campaign_followup(request: Request):
     fc.sent = db.query(func.count(MsgLog.id)).filter_by(campaign_id=fc.id,status="sent").scalar() or 0
     fc.failed = db.query(func.count(MsgLog.id)).filter_by(campaign_id=fc.id,status="failed").scalar() or 0
     fc.status="completed"
+    fc_id = fc.id
     db.commit(); db.close()
-    return RedirectResponse(f"/campaigns/{fc.id}",303)
+    return RedirectResponse(f"/campaigns/{fc_id}",303)
 
 # ══ AI ══
 @app.post("/api/ai/generate")
 async def ai_generate(request: Request):
     f = await request.form(); goal = f.get("goal","")
     result = call_ai([{"role":"system","content":"Write 3 SMS variants under 160 chars. Nigerian English. Number 1. 2. 3."},{"role":"user","content":f"Goal: {goal}"}],max_tokens=400)
-    if not result: return JSONResponse({"error":"AI unavailable - add API key in Settings"},500)
+    if not result: return JSONResponse({"error":"AI unavailable - add API key in Settings"},400)
     lines = [re.sub(r"^\d+\.\s*","",l).strip() for l in result.split("\n") if l.strip() and len(l)>8]
     return JSONResponse({"variants":(lines or[result.strip()[:159]])[:3]})
 
@@ -885,7 +889,7 @@ async def webhook(request: Request):
                 ctact = Contact(phone=frm, name=frm)
                 db.add(ctact); db.flush()
             
-            in_log = MsgLog(phone=frm, body=txt, direction="inbound", status="delivered",
+            in_log = MsgLog(campaign_id="", phone=frm, body=txt, direction="inbound", status="delivered",
                            sent_at=datetime.utcnow(), contact_id=ctact.id)
             db.add(in_log)
             
@@ -909,7 +913,7 @@ async def webhook(request: Request):
             if reply:
                 try:
                     ok, smid = send_sms(frm, reply)
-                    reply_log = MsgLog(phone=frm, body=reply, direction="outbound",
+                    reply_log = MsgLog(campaign_id="", phone=frm, body=reply, direction="outbound",
                                       status="sent" if ok else "failed",
                                       msgid=smid if ok else "", sent_at=datetime.utcnow(), contact_id=ctact.id)
                     db.add(reply_log)
@@ -952,7 +956,7 @@ async def debug_page(request: Request):
     recent_fails = db.query(MsgLog).filter_by(status="failed",direction="outbound").order_by(desc(MsgLog.sent_at)).limit(10).all()
     if recent_fails:
         lines.append("\n-- Recent Failures --")
-        for fl in recent_fails: lines.append(f"  {fl.phone}: {fl.error[:80]}")
+        for fl in recent_fails: lines.append(f"  {fl.phone}: {(fl.error or '')[:80]}")
     db.close()
     
     gw_ok,gw_msg = test_gw()
